@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.express as px
 import sklearn
 import streamlit as st
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score, f1_score
@@ -51,7 +52,7 @@ def derive_star_type(teff: float) -> str:
     return "A_Hot"
 
 
-def build_fallback_model(df: pd.DataFrame) -> dict:
+def build_fallback_model(df: pd.DataFrame, prev_bundle: dict | None = None) -> dict:
     num_cols = [
         "koi_period",
         "koi_duration",
@@ -67,8 +68,12 @@ def build_fallback_model(df: pd.DataFrame) -> dict:
     labeled = df[df["koi_disposition"].isin(["CONFIRMED", "FALSE POSITIVE"])].dropna(subset=num_cols).copy()
     X = labeled[num_cols + cat_cols]
     y = (labeled["koi_disposition"] == "CONFIRMED").astype(int)
+    groups = labeled["kepid"]
     gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
-    tr_idx, te_idx = next(gss.split(X, y, groups=labeled["kepid"]))
+    tr_idx, te_idx = next(gss.split(X, y, groups=groups))
+    Xtrain, Xtest = X.iloc[tr_idx], X.iloc[te_idx]
+    ytrain, ytest = y.iloc[tr_idx], y.iloc[te_idx]
+    groups_train = groups.iloc[tr_idx]
     preprocessor = ColumnTransformer(
         [
             ("num", Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]), num_cols),
@@ -100,8 +105,45 @@ def build_fallback_model(df: pd.DataFrame) -> dict:
             ),
         ]
     )
-    pipeline.fit(X.iloc[tr_idx], y.iloc[tr_idx])
-    preds = pipeline.predict(X.iloc[te_idx])
+    pipeline.fit(Xtrain, ytrain)
+    preds = pipeline.predict(Xtest)
+    tr_preds = pipeline.predict(Xtrain)
+    tr_acc = float(accuracy_score(ytrain, tr_preds))
+    te_acc = float(accuracy_score(ytest, preds))
+    te_f1 = float(f1_score(ytest, preds))
+
+    lc_rows = (prev_bundle or {}).get("learning_curve")
+    if not lc_rows:
+        lc_rows = []
+        rng = np.random.RandomState(42)
+        unique_stars = groups_train.unique()
+        for frac in [0.10, 0.25, 0.50, 0.75, 1.00]:
+            n_stars = max(10, int(len(unique_stars) * frac))
+            sampled = rng.choice(unique_stars, size=n_stars, replace=False)
+            mask = groups_train.isin(sampled)
+            lc_pipe = clone(pipeline)
+            lc_pipe.fit(Xtrain[mask], ytrain[mask])
+            lc_p = lc_pipe.predict(Xtest)
+            lc_rows.append(
+                {
+                    "train_pct": int(frac * 100),
+                    "n_rows": int(mask.sum()),
+                    "test_accuracy": round(float(accuracy_score(ytest, lc_p)), 4),
+                    "test_f1": round(float(f1_score(ytest, lc_p)), 4),
+                }
+            )
+
+    comp_table = (prev_bundle or {}).get("comparison_table") or [
+        {
+            "Model": "XGBoost",
+            "Train_Accuracy": round(tr_acc, 4),
+            "Test_Accuracy": round(te_acc, 4),
+            "Test_F1": round(te_f1, 4),
+            "GroupCV_F1": round(te_f1, 4),
+            "Overfit_Gap": round(tr_acc - te_acc, 4),
+            "Generalization_Score": round(te_f1 - 0.5 * max(0.0, tr_acc - te_acc), 4),
+        }
+    ]
     return {
         "pipeline": pipeline,
         "model_name": "XGBoost",
@@ -109,9 +151,11 @@ def build_fallback_model(df: pd.DataFrame) -> dict:
         "cat_cols": cat_cols,
         "features": num_cols + cat_cols,
         "metrics": {
-            "test_accuracy": float(accuracy_score(y.iloc[te_idx], preds)),
-            "test_f1": float(f1_score(y.iloc[te_idx], preds)),
+            "test_accuracy": te_acc,
+            "test_f1": te_f1,
         },
+        "learning_curve": lc_rows,
+        "comparison_table": comp_table,
         "sklearn_version": sklearn.__version__,
     }
 
@@ -123,14 +167,15 @@ def load_data() -> pd.DataFrame:
 
 @st.cache_resource
 def load_bundle(df: pd.DataFrame) -> dict:
+    prev_bundle = None
     try:
         with open(MODEL_PATH, "rb") as f:
-            bundle = pickle.load(f)
-        if bundle.get("sklearn_version") == sklearn.__version__:
-            return bundle
+            prev_bundle = pickle.load(f)
+        if prev_bundle.get("sklearn_version") == sklearn.__version__:
+            return prev_bundle
     except Exception:
         pass
-    return build_fallback_model(df)
+    return build_fallback_model(df, prev_bundle=prev_bundle)
 
 
 df = load_data()

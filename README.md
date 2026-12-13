@@ -43,3 +43,7 @@ Using `StandardScaler` on the nine physical transit/stellar features and `OneHot
 - **Domain:** Observational astronomy and exoplanet transit vetting.
 
 This project pairs reproducible notebook-first cleaning and model selection in `EDA.ipynb` with an interactive dashboard in `app.py`.
+
+## Live App
+
+Explore the deployed interactive dashboard on Streamlit Community Cloud: https://nasakeplerexoplanetclassifier-8bc2jppptrhcdxagijsn4c.streamlit.app/
